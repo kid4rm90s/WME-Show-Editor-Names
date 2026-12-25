@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Show Editor Names
 // @namespace    https://greasyfork.org/users/1087400
-// @version      2026.01.11.05
+// @version      2026.12.25.02
 // @description  Display usernames below visible editor icons on the map in Waze Map Editor (WME). Includes settings in sidebar
 // @author       kid4rm90s
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -23,19 +23,42 @@
 
 (function() {
   ('use strict');
-  const updateMessage = `<strong>Version 2026.01.11.04:</strong><br>
-    - now Hardhat icons can be used instead of native editor icons<br>
-    - added special hardhat icons for specific users<br>
-    - added option to show/hide current user's position marker<br>
-    - Proper editor name detection<br>
-    - Minor improvements and bug fixes with dark mode support<br>`;
+  const updateMessage = `<strong>Version ${GM_info.script.version}:</strong><br>
+    - Migrated to WME SDK async mode (beta v2.387 verified)<br>
+    - Redesigned sidebar UI with full light &amp; dark theme support<br>
+    - Re-enabled LayerSwitcher checkbox synced with sidebar<br>
+    - Added editor row quick actions (profile link &amp; private chat)<br>
+    - Improved position marker layer performance with redrawLayer()<br>
+    - Minor bug fixes, concurrency guard, and quieter default logging<br>`;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
   const downloadUrl = GM_info.script.downloadURL;
   const forumURL = 'https://greasyfork.org/scripts/562181-wme-show-editor-names/feedback';
+  const LAYER_SWITCHER_NAME = 'Editor Names';
+  const POSITION_LAYER_NAME = 'my_position_layer';
+  const POSITION_FEATURE_ID = 'my_position_marker';
+  const DEFAULT_MARKER_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAA4AAAAOCAYAAAAfSC3RAAAABHNCSVQICAgIfAhkiAAAAAlwSFlzAAAAowAAAKMB8MeazgAAABl0RVh0U29mdHdhcmUAd3d3Lmlua3NjYXBlLm9yZ5vuPBoAAAEkSURBVCiRndI9LwRRFMbx3+zOzO7sYhcvhVJBIRGJQkIiEYlCQkIiEYlCQkIiEYlCQiIRiUJCIhGJQkIikYhEYhcv2Z3dnZ3Zndmdm8IXnOI8v/ucW6RSqdwCKAoii6IoiiKZTBJFEa1WKwAGg0G73e6eTqdzBehJkqRpmqbruhKGoaqq6na7XQB1Xdc0TVNEUVQURdE0TU3TNEVRlFQqFYC+YRiapmmapmmapmmapmmapmmapmmapmma/gu01lprbdd1f1prrd1u1+/3+/1+v9/vD4ZtNpuapqmqqiiKoqqqqiiK8vl8fn5+fn5+fn5+fn5+fn5+/u/n5+fn5+fn5+fn5+fn5+fn5+fn5+f/v9frBYZBEARB';
+
   let wmeSDK;
   let editorLabels = {};
   let updateInterval;
+  let updateDebounceTimer;
+  let isUpdating = false;
+  let pendingUpdate = false;
+  let tooltipObserver;
+  let mapMutationObserver;
+  let positionRafId = null;
+  let isPositionFrameRunning = false;
+  let positionFrameQueued = false;
+  let cachedMapContainer = null;
+  let userListContainer = null;
+  let editorCountBadge = null;
+  let statusEl = null;
+  let positionLayerReady = false;
+  const positionLayerStyle = {
+    icon: DEFAULT_MARKER_ICON,
+  };
+  let layerSwitcherRegistered = false;
   let missingUsers = new Set(); // Cache for users not found in W.model.users
   let tooltipCache = {}; // Cache for usernames extracted from tooltips
   let pendingTooltips = new Map(); // Track userId -> {markerElement, position} associations
@@ -48,6 +71,7 @@
     showMyPosition: true, // Show current user's position marker
     showMyPositionOnMap: true, // Show current user's icon on the map
     specialHardhatUsers: {}, // Object mapping username to special hardhat icon name
+    editorsCardCollapsed: false, // Persist collapsible Detected Editors card state
   };
   
   let detectedUsers = new Set(); // Track all detected users
@@ -146,51 +170,171 @@
     
   // Load settings from localStorage
   
+  function getHardHatIconByName(iconName) {
+    if (!iconName) return null;
+    const hatVarName = 'HardHat' + iconName;
+    return typeof window[hatVarName] !== 'undefined' ? window[hatVarName] : null;
+  }
+
+  function getHardHatIconForLevel(level) {
+    if (level === 1) return window.HardHatGreen;
+    if (level === 2) return window.HardHatOrange;
+    if (level === 3) return window.HardHatBrown;
+    if (level === 4) return window.HardHatBlue;
+    if (level === 5) return window.HardHatRed;
+    if (level === 6) return window.HardHatLightBlue;
+    return window.HardHatRed;
+  }
+
+  async function getCurrentUserInfo() {
+    try {
+      if (wmeSDK?.State && typeof wmeSDK.State.getUserInfo === 'function') {
+        const sdkUser = await wmeSDK.State.getUserInfo();
+        if (sdkUser && sdkUser.userName) {
+          return sdkUser;
+        }
+      }
+    } catch (e) {
+      log(`SDK State.getUserInfo() failed: ${e.message}`);
+    }
+
+    if (typeof W !== 'undefined' && W.loginManager?.user?.userName) {
+      return W.loginManager.user;
+    }
+
+    return null;
+  }
+
+  function escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function updatePanelCounts() {
+    const total = detectedUsers.size;
+    const specialCount = Array.from(detectedUsers).filter((u) => Boolean(settings.specialHardhatUsers[u])).length;
+    if (editorCountBadge) {
+      editorCountBadge.textContent = `${specialCount}/${total}`;
+    }
+    if (statusEl) {
+      statusEl.textContent = total === 0
+        ? 'No editors detected in viewport.'
+        : `${total} editor${total === 1 ? '' : 's'} detected (${specialCount} special hat${specialCount === 1 ? '' : 's'}).`;
+    }
+  }
+
   function refreshDetectedUsersList() {
-    const container = window.wmeEditorNamesUserListContainer;
+    const container = userListContainer;
     log(`refreshDetectedUsersList called. Container exists: ${!!container}, Users: ${Array.from(detectedUsers).join(', ')}`);
+    updatePanelCounts();
     if (!container) return;
-    
-    const users = Array.from(detectedUsers).sort();
+
+    const users = Array.from(detectedUsers).sort((a, b) => a.localeCompare(b));
     if (users.length === 0) {
-      container.innerHTML = '<small style="color:#999;">No editors detected yet. Move the map to detect editors.</small>';
+      container.innerHTML = '<div class="wme-en-empty">No editors detected yet. Move the map to detect editors.</div>';
       return;
     }
-    
+
     log(`Updating container HTML with ${users.length} users`);
-    container.innerHTML = users.map((username, index) => {
-      const isChecked = settings.specialHardhatUsers[username] ? 'checked' : '';
+    container.innerHTML = '';
+
+    users.forEach((username, index) => {
       const assignedIcon = settings.specialHardhatUsers[username] || '';
-      return `
-        <label style="display:block; margin:3px 0; padding: 3px; background: ${isChecked ? '#e8f5e9' : 'transparent'};">
-          <input type="checkbox" class="wme-special-user-checkbox" value="${username}" ${isChecked} data-username="${username}">
-          <span style="font-weight: ${isChecked ? 'bold' : 'normal'}; color: var(--primary-text-color, #000);">${username}</span>
-          ${assignedIcon ? `<small style="color: var(--secondary-text-color, #666); margin-left:5px;">(${assignedIcon})</small>` : ''}
-        </label>
-      `;
-    }).join('');
-    
-    // Add event listeners to checkboxes
-    const checkboxes = container.querySelectorAll('.wme-special-user-checkbox');
-    checkboxes.forEach((checkbox, index) => {
-      checkbox.addEventListener('change', (e) => {
-        const username = e.target.dataset.username;
+      const isChecked = Boolean(assignedIcon);
+      const hatSrc = assignedIcon ? getHardHatIconByName(assignedIcon) : null;
+      const checkboxId = `wme-en-user-${index}`;
+
+      const row = document.createElement('div');
+      row.className = `wme-layer-row wme-en-user-row${isChecked ? ' wme-en-user-assigned' : ''}`;
+
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.className = 'wme-checkbox wme-special-user-checkbox';
+      checkbox.id = checkboxId;
+      checkbox.value = username;
+      checkbox.checked = isChecked;
+      checkbox.dataset.username = username;
+
+      checkbox.addEventListener('change', async (e) => {
+        const targetUsername = e.target.dataset.username;
         if (e.target.checked) {
-          // Assign a special hardhat icon
           const iconIndex = Object.keys(settings.specialHardhatUsers).length % SpecialHatsList.length;
           const iconName = SpecialHatsList[iconIndex];
-          settings.specialHardhatUsers[username] = iconName;
-          logInfo(`Special hardhat ${iconName} assigned to ${username}`);
+          settings.specialHardhatUsers[targetUsername] = iconName;
+          logInfo(`Special hardhat ${iconName} assigned to ${targetUsername}`);
         } else {
-          delete settings.specialHardhatUsers[username];
-          logInfo(`Special hardhat removed from ${username}`);
+          delete settings.specialHardhatUsers[targetUsername];
+          logInfo(`Special hardhat removed from ${targetUsername}`);
         }
         saveSettings();
-        updateEditorLabels();
-        showMyPositionMarker(); // Update the position marker if it's the current user
-        showCenterMapImage(); // Update the center map image overlay
-        refreshDetectedUsersList(); // Refresh to show assigned icon
+        await updateEditorLabels();
+        refreshDetectedUsersList();
       });
+
+      const label = document.createElement('label');
+      label.className = 'wme-layer-label';
+      label.htmlFor = checkboxId;
+      label.textContent = username;
+      label.title = assignedIcon ? `Assigned: ${assignedIcon}` : 'Check to assign a special hardhat';
+
+      row.appendChild(checkbox);
+
+      if (hatSrc) {
+        const preview = document.createElement('img');
+        preview.className = 'wme-en-hat-preview';
+        preview.src = hatSrc;
+        preview.alt = assignedIcon;
+        preview.title = assignedIcon;
+        row.appendChild(preview);
+      }
+
+      row.appendChild(label);
+
+      const actions = document.createElement('span');
+      actions.className = 'wme-en-user-actions';
+
+      const profileBtn = document.createElement('button');
+      profileBtn.type = 'button';
+      profileBtn.className = 'wme-en-icon-btn';
+      profileBtn.title = `Open ${username}'s Waze profile`;
+      profileBtn.setAttribute('aria-label', `Open ${username}'s Waze profile`);
+      profileBtn.innerHTML = '<i class="w-icon w-icon-user" aria-hidden="true"></i>';
+      profileBtn.addEventListener('click', async () => {
+        try {
+          if (wmeSDK?.DataModel?.Users?.getLocalizedUserProfileLink) {
+            const url = await wmeSDK.DataModel.Users.getLocalizedUserProfileLink({ userName: username });
+            if (url) window.open(url, '_blank', 'noopener,noreferrer');
+          }
+        } catch (err) {
+          logError(`Failed to open profile for ${username}: ${err.message}`);
+        }
+      });
+
+      const chatBtn = document.createElement('button');
+      chatBtn.type = 'button';
+      chatBtn.className = 'wme-en-icon-btn';
+      chatBtn.title = `Start chat with ${username}`;
+      chatBtn.setAttribute('aria-label', `Start chat with ${username}`);
+      chatBtn.innerHTML = '<i class="w-icon w-icon-chat" aria-hidden="true"></i>';
+      chatBtn.addEventListener('click', async () => {
+        try {
+          if (wmeSDK?.Chat?.startChat) {
+            await wmeSDK.Chat.startChat({ userName: username });
+          }
+        } catch (err) {
+          logError(`Failed to start chat with ${username}: ${err.message}`);
+        }
+      });
+
+      actions.appendChild(profileBtn);
+      actions.appendChild(chatBtn);
+      row.appendChild(actions);
+
+      container.appendChild(row);
     });
   }
   
@@ -228,9 +372,12 @@
     console.info(`${scriptName}: ${message}`);
   }
 
-  // Inject CSS for editor name labels
+  // Inject CSS for editor name labels and Mode A sidebar panel
   function injectCSS() {
+    if (document.getElementById('wme-en-styles')) return;
+
     const style = document.createElement('style');
+    style.id = 'wme-en-styles';
     style.textContent = `
             .wme-editor-name-label {
                 position: absolute !important;
@@ -242,7 +389,6 @@
                 padding: 3px 8px !important;
                 border-radius: 4px !important;
                 font-size: 12px !important;
-                font-family: Arial, Helvetica, sans-serif !important;
                 font-weight: bold !important;
                 white-space: nowrap !important;
                 pointer-events: none !important;
@@ -260,16 +406,6 @@
             .onlineEditorMarker--rHUxm,
             .map-marker[data-id] {
                 position: relative !important;
-            }
-            #wme-editor-names-settings {
-                padding: 10px;
-            }
-            #wme-editor-names-settings h3 {
-                margin-top: 0;
-                margin-bottom: 10px;
-            }
-            .wme-editor-names-option {
-                margin: 10px 0;
             }
             .wme-center-map-image {
                 position: fixed !important;
@@ -290,7 +426,6 @@
                 padding: 3px 8px !important;
                 border-radius: 4px !important;
                 font-size: 12px !important;
-                font-family: Arial, Helvetica, sans-serif !important;
                 font-weight: bold !important;
                 white-space: nowrap !important;
                 text-align: center !important;
@@ -298,343 +433,552 @@
                 border: 1px solid rgba(255, 255, 255, 0.3) !important;
                 box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5) !important;
             }
+
+            /* Allow using the script tab even when WME overlays #sidebar at low zoom (e.g. zoom 11) */
+            #sidebar .overlay.editingDisabled {
+                display: none !important;
+            }
+
+            /* === /wme-ui Mode A Panel === */
+            .wme-script-panel.wme-en-panel {
+                box-sizing: border-box;
+                padding: 4px;
+                font-family: inherit;
+                font-size: 11px;
+                line-height: 1.45;
+                color: var(--content_default, #333333);
+            }
+            .wme-en-panel *,
+            .wme-en-panel *::before,
+            .wme-en-panel *::after {
+                box-sizing: border-box;
+            }
+            .wme-en-panel .wme-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 6px;
+                padding: 7px 9px;
+                margin-bottom: 8px;
+                border-radius: 6px;
+                background: linear-gradient(135deg, #DC143C 0%, #7d0b22 100%);
+                color: #ffffff;
+            }
+            .wme-en-panel .wme-header-title {
+                flex: 1 1 auto;
+                min-width: 0;
+                font-size: 12px;
+                font-weight: 700;
+                letter-spacing: 0.3px;
+                color: #ffffff;
+                text-decoration: none;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .wme-en-panel .wme-header-title:hover {
+                text-decoration: underline;
+            }
+            .wme-en-panel .wme-header-version {
+                flex: none;
+                font-size: 9px;
+                font-weight: 500;
+                color: rgba(255, 255, 255, 0.9);
+            }
+            .wme-en-panel .wme-card {
+                padding: 6px 8px;
+                margin-bottom: 6px;
+                border: 1px solid var(--hairline, #dadce0);
+                border-radius: 6px;
+                background: var(--background_default, #ffffff);
+            }
+            .wme-en-panel .wme-card-header {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                padding: 4px 6px;
+                margin: -6px -8px 6px -8px;
+                border-radius: 6px 6px 0 0;
+                border-bottom: 1px solid var(--hairline, #dadce0);
+                border-left: 3px solid #29B6F6;
+                background: var(--surface_default, #f8f9fa);
+                user-select: none;
+            }
+            .wme-en-panel .wme-card-collapsible > .wme-card-header {
+                cursor: pointer;
+            }
+            .wme-en-panel .wme-card-collapsible > .wme-card-header:hover .wme-card-title {
+                text-decoration: underline;
+            }
+            .wme-en-panel .wme-card-collapsible > .wme-card-header:focus-visible {
+                outline: 2px solid var(--primary, #0073e6);
+                outline-offset: 2px;
+            }
+            .wme-en-panel .wme-card-title {
+                flex: 1 1 auto;
+                min-width: 0;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.6px;
+                text-transform: uppercase;
+                color: var(--primary, #0073e6);
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .wme-en-panel .wme-card-count {
+                flex: none;
+                font-size: 9px;
+                font-weight: 600;
+                color: var(--content_p2, #5f6368);
+            }
+            .wme-en-panel .wme-caret {
+                flex: none;
+                width: 10px;
+                text-align: center;
+                font-size: 10px;
+                line-height: 1;
+                color: #29B6F6;
+            }
+            .wme-en-panel .wme-card-collapsed > .wme-card-header {
+                margin-bottom: -6px;
+                border-bottom: none;
+                border-radius: 6px;
+            }
+            .wme-en-panel .wme-card-collapsed > .wme-card-body {
+                display: none;
+            }
+            .wme-en-panel .wme-layer-row {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                min-height: 20px;
+                margin: 0 0 3px;
+                padding: 2px 4px;
+                border-radius: 4px;
+            }
+            .wme-en-panel .wme-layer-row:hover {
+                background: var(--surface_default, #f8f9fa);
+            }
+            .wme-en-panel .wme-layer-row:last-child {
+                margin-bottom: 0;
+            }
+            .wme-en-panel .wme-layer-row > input.wme-checkbox {
+                flex: 0 0 auto;
+                box-sizing: border-box;
+                width: 14px !important;
+                height: 14px !important;
+                min-width: 14px;
+                margin: 0 !important;
+                padding: 0 !important;
+                cursor: pointer;
+                accent-color: var(--primary, #0073e6);
+            }
+            .wme-en-panel .wme-layer-label {
+                flex: 1 1 auto;
+                min-width: 0;
+                margin: 0;
+                font-size: 11px;
+                line-height: 1.3;
+                color: var(--content_p1, #202124);
+                cursor: pointer;
+                user-select: none;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .wme-en-panel .wme-en-hint {
+                margin: -1px 0 6px 24px;
+                font-size: 9px;
+                line-height: 1.3;
+                color: var(--content_p2, #5f6368);
+            }
+            .wme-en-panel .wme-en-hint:last-child {
+                margin-bottom: 0;
+            }
+            .wme-en-panel .wme-en-users-scroll {
+                max-height: 280px;
+                overflow-y: auto;
+                padding-right: 2px;
+            }
+            .wme-en-panel .wme-en-user-assigned {
+                background: var(--surface_variant, #f0f1f3);
+                border-left: 2px solid var(--primary, #0073e6);
+            }
+            .wme-en-panel .wme-en-user-assigned .wme-layer-label {
+                font-weight: 700;
+            }
+            .wme-en-panel .wme-en-hat-preview {
+                flex: none;
+                width: 18px;
+                height: 15px;
+                object-fit: contain;
+            }
+            .wme-en-panel .wme-en-user-actions {
+                display: flex;
+                align-items: center;
+                gap: 2px;
+                flex: none;
+            }
+            .wme-en-panel .wme-en-icon-btn {
+                width: 20px !important;
+                height: 20px !important;
+                min-width: 20px !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                border: none !important;
+                border-radius: 3px;
+                background: transparent !important;
+                color: var(--content_p2, #5f6368);
+                font-size: 11px;
+                line-height: 1;
+                cursor: pointer;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+            }
+            .wme-en-panel .wme-en-icon-btn .w-icon {
+                font-size: 14px;
+                line-height: 1;
+            }
+            .wme-en-panel .wme-en-icon-btn:hover {
+                background: var(--surface_variant, #f0f1f3) !important;
+                color: var(--primary, #0073e6);
+            }
+            .wme-en-panel .wme-en-empty {
+                padding: 6px 4px;
+                font-size: 10px;
+                font-style: italic;
+                color: var(--content_p3, #a0a0a0);
+            }
+            .wme-en-panel .wme-status {
+                margin: 6px 2px 2px;
+                font-size: 10px;
+                font-style: italic;
+                color: var(--content_p2, #5f6368);
+            }
+            .wme-en-panel .wme-en-hidden {
+                display: none !important;
+            }
         `;
     document.head.appendChild(style);
     log('CSS injected');
   }
 
-  function setupUI() {
-    // Register sidebar tab
-    if (wmeSDK && wmeSDK.Sidebar) {
-      wmeSDK.Sidebar.registerScriptTab()
-        .then(({ tabLabel, tabPane }) => {
-          tabLabel.innerText = 'Editor Names';
-          tabLabel.title = 'Show/Hide editor usernames on map';
+  async function setupUI() {
+    if (!wmeSDK?.Sidebar) return;
 
-          // Create settings UI
-          tabPane.innerHTML = `
-                    <div id="wme-editor-names-settings">
-                        <h3>Editor Names Settings</h3>
-                        <div class="wme-editor-names-option">
-                            <label>
-                                <input type="checkbox" id="wme-editor-names-enabled" ${settings.enabled ? 'checked' : ''}>
-                                <span>Show editor usernames on map</span>
-                            </label>
+    try {
+      const { tabLabel, tabPane } = await wmeSDK.Sidebar.registerScriptTab();
+      tabLabel.textContent = 'Editor Names';
+      tabLabel.title = 'Show/Hide editor usernames on map';
+
+      const isSpecialChecked = Object.keys(settings.specialHardhatUsers).length > 0;
+      const isCollapsed = Boolean(settings.editorsCardCollapsed);
+
+      tabPane.classList.add('wme-script-panel', 'wme-en-panel');
+      tabPane.innerHTML = `
+                <div class="wme-header">
+                    <a class="wme-header-title" href="${escapeHtml(forumURL)}" target="_blank" rel="noopener noreferrer">${escapeHtml(scriptName)}</a>
+                    <span class="wme-header-version">v${escapeHtml(scriptVersion)}</span>
+                </div>
+
+                <div class="wme-card">
+                    <div class="wme-card-header">
+                        <span class="wme-card-title">Display Settings</span>
+                    </div>
+                    <div class="wme-card-body">
+                        <div class="wme-layer-row">
+                            <input class="wme-checkbox" type="checkbox" id="wme-editor-names-enabled" ${settings.enabled ? 'checked' : ''}>
+                            <label class="wme-layer-label" for="wme-editor-names-enabled">Show editor usernames on map</label>
                         </div>
-                        <div class="wme-editor-names-option">
-                            <small>Displays the username below each visible editor icon on the map.</small>
+                        <div class="wme-en-hint">Displays the username below each visible editor icon.</div>
+
+                        <div class="wme-layer-row">
+                            <input class="wme-checkbox" type="checkbox" id="wme-editor-hardhat-enabled" ${settings.showHardhat ? 'checked' : ''}>
+                            <label class="wme-layer-label" for="wme-editor-hardhat-enabled">Show editors as Hardhat</label>
                         </div>
-                        <div class="wme-editor-names-option">
-                            <label>
-                                <input type="checkbox" id="wme-editor-hardhat-enabled" ${settings.showHardhat ? 'checked' : ''}>
-                                <span>Show editors as Hardhat</span>
-                            </label>
+                        <div class="wme-en-hint">Replace native icons with color-coded hardhat icons by level.</div>
+
+                        <div class="wme-layer-row">
+                            <input class="wme-checkbox" type="checkbox" id="wme-show-me-on-map" ${settings.showMyPositionOnMap ? 'checked' : ''}>
+                            <label class="wme-layer-label" for="wme-show-me-on-map">Show Me on Map</label>
                         </div>
-                        <div class="wme-editor-names-option">
-                            <small>Replace native editor icons with hardhat icons (color-coded by level).</small>
-                        </div>
-                            <div class="wme-editor-names-option">
-                            <label>
-                                <input type="checkbox" id="wme-show-me-on-map" ${settings.showMyPositionOnMap ? 'checked' : ''}>
-                                <span>Show Me on Map</span>
-                            </label>
-                        </div>
-                        <div class="wme-editor-names-option">
-                            <small>Display your own position icon on the map.</small>
-                        </div>
-                        <div class="wme-editor-names-option">
-                            <label>
-                                <input type="checkbox" id="wme-editor-special-hardhat-enabled" ${Object.keys(settings.specialHardhatUsers).length > 0 ? 'checked' : ''}>
-                                <span>Enable Special Hardhat Icons</span>
-                            </label>
-                        </div>
-                        <div class="wme-editor-names-option" id="wme-special-hardhat-list" style="margin-left: 20px; max-height: 300px; overflow-y: auto; ${
-                          Object.keys(settings.specialHardhatUsers).length > 0 || detectedUsers.size > 0 ? '' : 'display:none;'
-                        }">
-                            <small style="display:block; margin-bottom:5px; font-weight:bold;">Detected Editors (check to apply special hardhat):</small>
-                            <div id="wme-detected-users-list" style="margin-top: 5px;"></div>
-                        </div>
-                        <div class="wme-editor-names-option">
-                            <small>Version: ${scriptVersion}</small>
+                        <div class="wme-en-hint">Display your own position marker at the map center.</div>
+
+                        <div class="wme-layer-row">
+                            <input class="wme-checkbox" type="checkbox" id="wme-editor-special-hardhat-enabled" ${isSpecialChecked ? 'checked' : ''}>
+                            <label class="wme-layer-label" for="wme-editor-special-hardhat-enabled">Enable Special Hardhat Icons</label>
                         </div>
                     </div>
-                `;
+                </div>
 
-          log('Tab pane HTML set. Looking for checkboxes...');
-          log(`Main checkbox: ${!!tabPane.querySelector('#wme-editor-names-enabled')}`);
-          log(`Hardhat checkbox: ${!!tabPane.querySelector('#wme-editor-hardhat-enabled')}`);
-          log(`Show Me checkbox: ${!!tabPane.querySelector('#wme-show-me-on-map')}`);
-          log(`Special hardhat checkbox: ${!!tabPane.querySelector('#wme-editor-special-hardhat-enabled')}`);
+                <div class="wme-card wme-card-collapsible${isCollapsed ? ' wme-card-collapsed' : ''}" id="wme-en-editors-card">
+                    <div class="wme-card-header" role="button" tabindex="0" aria-expanded="${!isCollapsed}" aria-controls="wme-en-editors-body">
+                        <span class="wme-caret">${isCollapsed ? '▸' : '▾'}</span>
+                        <span class="wme-card-title">Detected Editors</span>
+                        <span class="wme-card-count" id="wme-en-editors-count">0/0</span>
+                    </div>
+                    <div class="wme-card-body" id="wme-en-editors-body">
+                        <div class="wme-en-users-scroll" id="wme-detected-users-list"></div>
+                    </div>
+                </div>
 
-          // Add event listener for username checkbox
-          const checkbox = tabPane.querySelector('#wme-editor-names-enabled');
-          if (checkbox) {
-            checkbox.addEventListener('change', (e) => {
-              settings.enabled = e.target.checked;
-              saveSettings();
-              toggleEditorNames(settings.enabled); // This calls updateEditorLabels which calls showMyPositionMarker
-              logInfo(`Editor names ${settings.enabled ? 'enabled' : 'disabled'}`);
-            });
-          }
+                <div class="wme-status" id="wme-en-status">Ready.</div>
+            `;
 
-          // Add event listener for hardhat checkbox
-          const hardhatCheckbox = tabPane.querySelector('#wme-editor-hardhat-enabled');
-          if (hardhatCheckbox) {
-            hardhatCheckbox.addEventListener('change', (e) => {
-              settings.showHardhat = e.target.checked;
-              saveSettings();
-              updateEditorLabels(); // Update all markers to apply/remove hardhat icons
-              logInfo(`Hardhat icons ${settings.showHardhat ? 'enabled' : 'disabled'}`);
-            });
-          }
-
-          // Add event listener for Show Me in Map checkbox
-          const showMeCheckbox = tabPane.querySelector('#wme-show-me-on-map');
-          log(`Show Me in Map checkbox element found: ${!!showMeCheckbox}`);
-          if (showMeCheckbox) {
-            showMeCheckbox.addEventListener('change', (e) => {
-              log(`Show Me in Map checkbox changed. Checked: ${e.target.checked}`);
-              settings.showMyPositionOnMap = e.target.checked;
-              log(`Updated settings.showMyPositionOnMap to: ${settings.showMyPositionOnMap}`);
-              saveSettings();
-              log('Calling showMyPositionMarker()...');
-              showMyPositionMarker(); // Update position marker immediately
-              log('Calling showCenterMapImage()...');
-              showCenterMapImage(); // Update center map image immediately
-              logInfo(`Show Me in Map ${settings.showMyPositionOnMap ? 'enabled' : 'disabled'}`);
-            });
-            log('Show Me in Map event listener attached successfully');
-          } else {
-            logError('Show Me in Map checkbox not found!');
-          }
-
-          // Add event listener for special hardhat checkbox
-          const specialHardhatCheckbox = tabPane.querySelector('#wme-editor-special-hardhat-enabled');
-          const specialHardhatList = tabPane.querySelector('#wme-special-hardhat-list');
-          
-          if (specialHardhatCheckbox && specialHardhatList) {
-            specialHardhatCheckbox.addEventListener('change', (e) => {
-              if (e.target.checked) {
-                specialHardhatList.style.display = 'block';
-                refreshDetectedUsersList();
-              } else {
-                specialHardhatList.style.display = 'none';
-                settings.specialHardhatUsers = {};
-                saveSettings();
-                updateEditorLabels();
-              }
-            });
-          }
-          
-          // Store reference for updating user list
-          window.wmeEditorNamesUserListContainer = tabPane.querySelector('#wme-detected-users-list');
-          
-          // Initial refresh of user list
-          refreshDetectedUsersList();
-
-          log('Sidebar tab registered');
-        })
-        .catch((error) => {
-          logError('Failed to register sidebar tab: ' + error.message);
+      const checkbox = tabPane.querySelector('#wme-editor-names-enabled');
+      if (checkbox) {
+        checkbox.addEventListener('change', async (e) => {
+          settings.enabled = e.target.checked;
+          saveSettings();
+          await toggleEditorNames(settings.enabled);
+          logInfo(`Editor names ${settings.enabled ? 'enabled' : 'disabled'}`);
         });
+      }
+
+      const hardhatCheckbox = tabPane.querySelector('#wme-editor-hardhat-enabled');
+      if (hardhatCheckbox) {
+        hardhatCheckbox.addEventListener('change', async (e) => {
+          settings.showHardhat = e.target.checked;
+          saveSettings();
+          await updateEditorLabels();
+          logInfo(`Hardhat icons ${settings.showHardhat ? 'enabled' : 'disabled'}`);
+        });
+      }
+
+      const showMeCheckbox = tabPane.querySelector('#wme-show-me-on-map');
+      if (showMeCheckbox) {
+        showMeCheckbox.addEventListener('change', async (e) => {
+          settings.showMyPositionOnMap = e.target.checked;
+          saveSettings();
+          await showMyPositionMarker();
+          await showCenterMapImage();
+          logInfo(`Show Me in Map ${settings.showMyPositionOnMap ? 'enabled' : 'disabled'}`);
+        });
+      }
+
+      const specialHardhatCheckbox = tabPane.querySelector('#wme-editor-special-hardhat-enabled');
+      const editorsCard = tabPane.querySelector('#wme-en-editors-card');
+      const editorsHeader = editorsCard?.querySelector('.wme-card-header');
+      const editorsCaret = editorsCard?.querySelector('.wme-caret');
+
+      const toggleEditorsCard = () => {
+        if (!editorsCard || !editorsHeader) return;
+        const collapsed = editorsCard.classList.toggle('wme-card-collapsed');
+        settings.editorsCardCollapsed = collapsed;
+        editorsHeader.setAttribute('aria-expanded', String(!collapsed));
+        if (editorsCaret) editorsCaret.textContent = collapsed ? '▸' : '▾';
+        saveSettings();
+      };
+
+      if (editorsHeader) {
+        editorsHeader.addEventListener('click', toggleEditorsCard);
+        editorsHeader.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            toggleEditorsCard();
+          }
+        });
+      }
+
+      if (specialHardhatCheckbox) {
+        specialHardhatCheckbox.addEventListener('change', async (e) => {
+          if (e.target.checked) {
+            if (editorsCard?.classList.contains('wme-card-collapsed')) {
+              toggleEditorsCard();
+            }
+            refreshDetectedUsersList();
+          } else {
+            settings.specialHardhatUsers = {};
+            saveSettings();
+            await updateEditorLabels();
+            refreshDetectedUsersList();
+          }
+        });
+      }
+
+      userListContainer = tabPane.querySelector('#wme-detected-users-list');
+      editorCountBadge = tabPane.querySelector('#wme-en-editors-count');
+      statusEl = tabPane.querySelector('#wme-en-status');
+
+      refreshDetectedUsersList();
+      log('Sidebar tab registered');
+    } catch (error) {
+      logError('Failed to register sidebar tab: ' + error.message);
     }
 
-    // Register layer switcher checkbox
-    // if (wmeSDK && wmeSDK.LayerSwitcher) {
-    //   try {
-    //     wmeSDK.LayerSwitcher.addLayerCheckbox({
-    //       name: 'Editor Names',
-    //       id: 'wme-editor-names-layer',
-    //       isCheckedByDefault: settings.enabled,
-    //     });
+    // Register LayerSwitcher checkbox (beta SDK v2.387 signature)
+    if (wmeSDK?.LayerSwitcher && !layerSwitcherRegistered) {
+      try {
+        await wmeSDK.LayerSwitcher.addLayerCheckbox({
+          name: LAYER_SWITCHER_NAME,
+          isChecked: settings.enabled,
+        });
+        layerSwitcherRegistered = true;
 
-    //     // Listen for layer checkbox toggle
-    //     wmeSDK.Events.on({
-    //       eventName: 'wme-layer-checkbox-toggled',
-    //       eventHandler: (e) => {
-    //         if (e.detail && e.detail.name === 'Editor Names') {
-    //           settings.enabled = e.detail.checked;
-    //           saveSettings();
-    //           toggleEditorNames(settings.enabled);
+        wmeSDK.Events.on({
+          eventName: 'wme-layer-checkbox-toggled',
+          eventHandler: async ({ checked, name }) => {
+            if (name !== LAYER_SWITCHER_NAME) return;
+            settings.enabled = checked;
+            saveSettings();
+            await toggleEditorNames(settings.enabled);
 
-    //           // Update sidebar checkbox if exists
-    //           const sidebarCheckbox = document.getElementById('wme-editor-names-enabled');
-    //           if (sidebarCheckbox) {
-    //             sidebarCheckbox.checked = settings.enabled;
-    //           }
-    //         }
-    //       },
-    //     });
+            const sidebarCheckbox = document.getElementById('wme-editor-names-enabled');
+            if (sidebarCheckbox) {
+              sidebarCheckbox.checked = settings.enabled;
+            }
+          },
+        });
 
-    //     log('Layer switcher checkbox registered');
-    //   } catch (error) {
-    //     logError('Failed to register layer switcher: ' + error.message);
-    //   }
-    // }
+        log('Layer switcher checkbox registered');
+      } catch (error) {
+        logError('Failed to register layer switcher: ' + error.message);
+      }
+    }
   }
 
-  function toggleEditorNames(enabled) {
+  async function toggleEditorNames(enabled) {
     logInfo(`Toggling editor names to: ${enabled}`);
 
     if (enabled) {
-      // Force update to create/show labels
-      logInfo('Creating/showing editor name labels...');
-      updateEditorLabels();
+      await updateEditorLabels();
 
-      // Then ensure all labels are visible by removing hidden class
       setTimeout(() => {
         const labels = document.querySelectorAll('.wme-editor-name-label');
-        logInfo(`Found ${labels.length} labels to show`);
-        labels.forEach((label) => {
-          label.classList.remove('wme-hidden');
-        });
-        
-        // Also show current user's SDK layer label
+        labels.forEach((label) => label.classList.remove('wme-hidden'));
+
         const currentUserLabel = document.querySelector('.editor-username-label');
-        if (currentUserLabel) {
-          currentUserLabel.classList.remove('wme-hidden');
-        }
-        
-        // Show center map label
+        if (currentUserLabel) currentUserLabel.classList.remove('wme-hidden');
+
         const centerLabel = document.getElementById('wme-center-map-label');
-        if (centerLabel) {
-          centerLabel.style.display = '';
-        }
+        if (centerLabel) centerLabel.style.display = '';
       }, 100);
     } else {
-      // Hide all labels by adding hidden class
       const labels = document.querySelectorAll('.wme-editor-name-label');
-      logInfo(`Hiding ${labels.length} labels`);
-      labels.forEach((label) => {
-        label.classList.add('wme-hidden');
-      });
-      
-      // Also hide current user's SDK layer label
+      labels.forEach((label) => label.classList.add('wme-hidden'));
+
       const currentUserLabel = document.querySelector('.editor-username-label');
-      if (currentUserLabel) {
-        currentUserLabel.classList.add('wme-hidden');
-      }
-      
-      // Hide center map label immediately
+      if (currentUserLabel) currentUserLabel.classList.add('wme-hidden');
+
       const centerLabel = document.getElementById('wme-center-map-label');
-      if (centerLabel) {
-        centerLabel.style.display = 'none';
-      }
+      if (centerLabel) centerLabel.style.display = 'none';
     }
   }
 
-  function initScript() {
-    log('Initializing...');
+  async function onWmeReady() {
+    log('WME Ready - Starting editor name display');
+    await setupUI();
 
-    // Load settings
-    loadSettings();
-
-    // Inject CSS first
-    injectCSS();
-
-    // Make sure W object exists
-    if (typeof W === 'undefined') {
-      log('W object not found, retrying...');
-      setTimeout(initScript, 500);
-      return;
+    try {
+      const currentUser = await getCurrentUserInfo();
+      if (currentUser?.userName) {
+        detectedUsers.add(currentUser.userName);
+        log(`Added current user to list: ${currentUser.userName}`);
+        refreshDetectedUsersList();
+      }
+    } catch (e) {
+      log(`Could not add current user to list: ${e.message}`);
     }
 
-    // Initialize WME SDK
+    await setupEditorNameDisplay();
+  }
+
+  async function initScript() {
+    log('Initializing...');
+    loadSettings();
+    injectCSS();
+
     try {
       wmeSDK = getWmeSdk({
         scriptId: 'wme-editor-names',
         scriptName: scriptName,
+        mode: 'async',
       });
-      log('WME SDK initialized');
+      log('WME SDK initialized in async mode');
     } catch (error) {
-      log(`Error initializing SDK: ${error.message}`);
-      // Continue without SDK
+      logError(`Error initializing SDK: ${error.message}`);
+      return;
     }
 
-    // Wait for WME to be ready
-    if (wmeSDK && wmeSDK.Events) {
-      wmeSDK.Events.once({ eventName: 'wme-ready' }).then(() => {
-        log('WME Ready - Starting editor name display');
-        setupUI();
-        
-        // Add current user to detected users list after UI is ready
-        try {
-          let currentUser = null;
-          if (wmeSDK && wmeSDK.User && typeof wmeSDK.User.getUserInfo === 'function') {
-            currentUser = wmeSDK.User.getUserInfo();
-          } else if (wmeSDK && wmeSDK.State && typeof wmeSDK.State.getUserInfo === 'function') {
-            currentUser = wmeSDK.State.getUserInfo();
-          } else if (typeof W !== 'undefined' && W.loginManager && W.loginManager.user) {
-            currentUser = W.loginManager.user;
-          }
-          
-          if (currentUser && currentUser.userName) {
-            detectedUsers.add(currentUser.userName);
-            log(`Added current user to list: ${currentUser.userName}`);
-            // Refresh the user list to show the current user
-            if (window.wmeEditorNamesUserListContainer) {
-              refreshDetectedUsersList();
-            }
-          }
-        } catch (e) {
-          log('Could not add current user to list:', e.message);
+    if (wmeSDK?.State && wmeSDK?.Events) {
+      try {
+        if (await wmeSDK.State.isReady()) {
+          await onWmeReady();
+        } else {
+          wmeSDK.Events.once({ eventName: 'wme-ready' }).then(onWmeReady);
         }
-        
-        setupEditorNameDisplay();
-      });
+      } catch (error) {
+        logError(`Error waiting for WME ready state: ${error.message}`);
+      }
     } else {
-      // Fallback if SDK not available
       log('SDK not available, retrying initialization...');
       setTimeout(initScript, 2000);
     }
   }
 
-  function setupEditorNameDisplay() {
+  function scheduleUpdate(delay = 150) {
+    clearTimeout(updateDebounceTimer);
+    updateDebounceTimer = setTimeout(() => {
+      updateEditorLabels();
+    }, delay);
+  }
+
+  async function setupEditorNameDisplay() {
     log('Setting up editor name display...');
 
-    // Set up tooltip observer to capture username data
     setupTooltipObserver();
 
-    // Update editor labels when map data loads
-    if (wmeSDK && wmeSDK.Events) {
+    if (wmeSDK?.Events) {
       wmeSDK.Events.on({
         eventName: 'wme-map-data-loaded',
-        eventHandler: () => {
-          // Clear missing users cache when new data loads
+        eventHandler: async () => {
           missingUsers.clear();
           log('Map data loaded - clearing missing users cache');
-          updateEditorLabels();
+          await updateEditorLabels();
         },
       });
 
-      // Update on map move
       wmeSDK.Events.on({
-        eventName: 'wme-map-move-end',
-        eventHandler: updateEditorLabels,
+        eventName: 'wme-map-move',
+        eventHandler: () => {
+          if (settings.showMyPositionOnMap) {
+            schedulePositionFrame();
+          }
+        },
       });
 
-      // Update on zoom
+      wmeSDK.Events.on({
+        eventName: 'wme-map-move-end',
+        eventHandler: async () => {
+          schedulePositionFrame();
+          await updateEditorLabels();
+        },
+      });
+
       wmeSDK.Events.on({
         eventName: 'wme-map-zoom-changed',
-        eventHandler: updateEditorLabels,
+        eventHandler: async () => {
+          schedulePositionFrame();
+          await updateEditorLabels();
+        },
       });
     }
 
-    // Set up MutationObserver to watch for new editor markers
-    setupMutationObserver();
+    window.addEventListener('resize', schedulePositionFrame);
 
-    // Initial update with longer delay to ensure WME has loaded all online editor data
-    setTimeout(updateEditorLabels, 3000); // Increased from 1000ms to 3000ms
+    await setupMutationObserver();
 
-    // Set up periodic updates (every 3 seconds)
-    updateInterval = setInterval(updateEditorLabels, 3000);
+    setTimeout(() => updateEditorLabels(), 3000);
+    updateInterval = setInterval(() => updateEditorLabels(), 3000);
 
     log('Editor name display setup complete');
   }
 
   function setupTooltipObserver() {
     // Watch for tooltips to capture username data
-    const observer = new MutationObserver((mutations) => {
+    tooltipObserver = new MutationObserver((mutations) => {
       mutations.forEach((mutation) => {
         mutation.addedNodes.forEach((node) => {
           // Get tooltip element
@@ -698,7 +1042,7 @@
       });
     });
 
-    observer.observe(document.body, {
+    tooltipObserver.observe(document.body, {
       childList: true,
       subtree: true,
     });
@@ -706,15 +1050,13 @@
     log('Tooltip observer started');
   }
 
-  function setupMutationObserver() {
+  async function setupMutationObserver() {
     // Watch for new editor markers being added to the DOM
-    const observer = new MutationObserver((mutations) => {
+    mapMutationObserver = new MutationObserver((mutations) => {
       let shouldUpdate = false;
       mutations.forEach((mutation) => {
         mutation.addedNodes.forEach((node) => {
           if (node.nodeType === 1) {
-            // Element node
-            // Check if it's an editor marker or contains one
             if (node.classList && (node.classList.contains('onlineEditorMarker--rHUxm') || node.classList.contains('map-marker'))) {
               shouldUpdate = true;
             } else if (node.querySelectorAll) {
@@ -728,15 +1070,25 @@
       });
 
       if (shouldUpdate) {
-        log('New editor markers detected, updating labels');
-        updateEditorLabels();
+        log('New editor markers detected, scheduling label update');
+        scheduleUpdate(150);
       }
     });
 
-    // Start observing the map container
-    const mapContainer = document.getElementById('map');
+    let mapContainer = null;
+    try {
+      if (wmeSDK?.Map?.getMapViewportElement) {
+        mapContainer = await wmeSDK.Map.getMapViewportElement();
+      }
+    } catch (e) {
+      log(`getMapViewportElement failed: ${e.message}`);
+    }
+    if (!mapContainer) {
+      mapContainer = document.getElementById('map');
+    }
+
     if (mapContainer) {
-      observer.observe(mapContainer, {
+      mapMutationObserver.observe(mapContainer, {
         childList: true,
         subtree: true,
       });
@@ -746,28 +1098,27 @@
     }
   }
 
-  function addEditorNameLayer() {
-    // No need to add a layer - we'll work with DOM elements directly
-    log('Setting up editor name display');
-  }
+  async function updateEditorLabels() {
+    if (isUpdating) {
+      pendingUpdate = true;
+      return;
+    }
 
-  function updateEditorLabels() {
+    isUpdating = true;
     try {
       // Show current user's position marker
-      showMyPositionMarker();
-      
+      await showMyPositionMarker();
+
       // Show center map image
-      showCenterMapImage();
-      
+      await showCenterMapImage();
+
       // Find all online editor markers in the DOM (excluding saved places)
       const allMarkers = document.querySelectorAll('.onlineEditorMarker--rHUxm, .map-marker[data-id]');
       const editorMarkers = Array.from(allMarkers).filter((marker) => {
-        // Exclude saved places markers and other non-editor markers
         const classes = marker.className || '';
         if (classes.includes('saved-places') || classes.includes('savedPlace')) {
           return false;
         }
-        // Only include markers with onlineEditorMarker class
         return classes.includes('onlineEditorMarker');
       });
 
@@ -777,36 +1128,20 @@
       editorMarkers.forEach((marker) => {
         const editorInfo = getEditorInfoFromMarker(marker);
         if (editorInfo && editorInfo.username) {
-          // Update hardhat icon based on settings
           replaceEditorIcon(marker, editorInfo);
         }
       });
-      
+
       // Skip username label processing if disabled
       if (!settings.enabled) {
         return;
       }
 
-      // Clear detected users to rebuild with only currently visible users
-      // But keep the current logged-in user
-      let currentUserName = null;
-      try {
-        let user = null;
-        if (wmeSDK && wmeSDK.User && typeof wmeSDK.User.getUserInfo === 'function') {
-          user = wmeSDK.User.getUserInfo();
-        } else if (wmeSDK && wmeSDK.State && typeof wmeSDK.State.getUserInfo === 'function') {
-          user = wmeSDK.State.getUserInfo();
-        } else if (typeof W !== 'undefined' && W.loginManager && W.loginManager.user) {
-          user = W.loginManager.user;
-        }
-        if (user && user.userName) {
-          currentUserName = user.userName;
-        }
-      } catch (e) {}
-      
+      // Clear detected users to rebuild with only currently visible users, keeping current user
+      const currentUser = await getCurrentUserInfo();
       detectedUsers.clear();
-      if (currentUserName) {
-        detectedUsers.add(currentUserName);
+      if (currentUser?.userName) {
+        detectedUsers.add(currentUser.userName);
       }
 
       // Clean up old labels first
@@ -817,10 +1152,9 @@
       let labelsFailed = 0;
 
       editorMarkers.forEach((marker) => {
-        // Check if marker is visible in the viewport
         const rect = marker.getBoundingClientRect();
         const isVisible = (
-          rect.width > 0 && 
+          rect.width > 0 &&
           rect.height > 0 &&
           rect.top >= 0 &&
           rect.left >= 0 &&
@@ -828,15 +1162,13 @@
           rect.right <= (window.innerWidth || document.documentElement.clientWidth)
         );
 
-        // Get the editor information from W.model.users using data-id
         const editorInfo = getEditorInfoFromMarker(marker);
 
         if (editorInfo && editorInfo.username) {
-          // Only track users whose markers are visible in the viewport
           if (isVisible) {
             detectedUsers.add(editorInfo.username);
           }
-          
+
           const result = addUsernameLabel(marker, editorInfo);
           if (result === 'created') {
             labelsAdded++;
@@ -848,21 +1180,22 @@
         }
       });
 
-      // Only log if there were new labels
       if (labelsAdded > 0) {
         logInfo(`Added ${labelsAdded} new editor name labels`);
       }
       log(`Markers: ${editorMarkers.length}, Updated: ${labelsUpdated}, Added: ${labelsAdded}, Failed: ${labelsFailed}`);
 
-      // Refresh the user list to show only currently visible users
-      log(`Refreshing user list. Detected users: ${Array.from(detectedUsers).join(', ')}`);
       refreshDetectedUsersList();
-
-      // Clean up labels for markers that no longer exist
       cleanupLabels();
     } catch (error) {
       logError(`Error updating editor labels: ${error.message}`);
       console.error(error);
+    } finally {
+      isUpdating = false;
+      if (pendingUpdate) {
+        pendingUpdate = false;
+        scheduleUpdate(100);
+      }
     }
   }
 
@@ -1116,39 +1449,20 @@
       // First, check if user is in special hardhat settings
       let isSpecialUser = false;
       if (username && settings.specialHardhatUsers && settings.specialHardhatUsers[username]) {
-        // Get assigned icon name from settings
         const iconName = settings.specialHardhatUsers[username];
-        // Build the variable name (e.g., 'HardHatSpecial1')
-        const hatVarName = 'HardHat' + iconName;
-        log(`🔍 Looking for special hardhat: ${hatVarName} for user ${username}`);
-        
-        if (typeof window[hatVarName] !== 'undefined') {
-          hardhatIcon = window[hatVarName];
+        const specialIcon = getHardHatIconByName(iconName);
+        if (specialIcon) {
+          hardhatIcon = specialIcon;
           isSpecialUser = true;
           log(`✅ Special hardhat assigned for ${username} using ${iconName}`);
         } else {
-          log(`⚠️ Special hardhat variable ${hatVarName} not found in window scope`);
+          log(`⚠️ Special hardhat variable HardHat${iconName} not found`);
         }
       }
-      
+
       // If not a special user, use rank-based hardhat
       if (!isSpecialUser) {
-        if (level === 1) {
-          hardhatIcon = HardHatGreen;
-        } else if (level === 2) {
-          hardhatIcon = HardHatOrange;
-        } else if (level === 3) {
-          hardhatIcon = HardHatBrown;
-        } else if (level === 4) {
-          hardhatIcon = HardHatBlue;
-        } else if (level === 5) {
-          hardhatIcon = HardHatRed;
-        } else if (level === 6) {
-          hardhatIcon = HardHatLightBlue;
-        } else {
-          // Default for higher levels
-          hardhatIcon = HardHatRed; // Using red for level 6+
-        }
+        hardhatIcon = getHardHatIconForLevel(level);
       }
 
       // Replace the icon
@@ -1162,39 +1476,111 @@
     }
   }
 
-  // Add current user's position marker
-  function showMyPositionMarker() {
-    if (!settings.showMyPosition) return;
+  async function getMapContainer() {
+    if (cachedMapContainer && document.body.contains(cachedMapContainer)) {
+      return cachedMapContainer;
+    }
+    try {
+      if (wmeSDK?.Map?.getMapViewportElement) {
+        cachedMapContainer = await wmeSDK.Map.getMapViewportElement();
+      }
+    } catch (e) {
+      log(`getMapViewportElement failed: ${e.message}`);
+    }
+    if (!cachedMapContainer) {
+      cachedMapContainer = document.getElementById('map');
+    }
+    return cachedMapContainer;
+  }
+
+  function schedulePositionFrame() {
+    if (!settings.showMyPositionOnMap) return;
+    if (positionRafId !== null) return;
+    positionRafId = requestAnimationFrame(async () => {
+      positionRafId = null;
+      await syncPositionMarkerFrame();
+    });
+  }
+
+  async function syncPositionMarkerFrame() {
+    if (!settings.showMyPositionOnMap) return;
+    if (isPositionFrameRunning) {
+      positionFrameQueued = true;
+      return;
+    }
+
+    isPositionFrameRunning = true;
+    try {
+      // Keep center map overlay locked to the viewport center smoothly
+      const mapContainer = await getMapContainer();
+      if (mapContainer) {
+        const mapRect = mapContainer.getBoundingClientRect();
+        const centerX = mapRect.left + mapRect.width / 2;
+        const centerY = mapRect.top + mapRect.height / 2;
+
+        const centerImage = document.getElementById('wme-center-map-image');
+        if (centerImage && centerImage.style.display !== 'none') {
+          centerImage.style.left = `${centerX}px`;
+          centerImage.style.top = `${centerY}px`;
+        }
+
+        const centerLabel = document.getElementById('wme-center-map-label');
+        if (centerLabel && centerLabel.style.display !== 'none') {
+          centerLabel.style.left = `${centerX}px`;
+          centerLabel.style.top = `${centerY + 25}px`;
+        }
+      }
+
+      // Smoothly move the SDK position marker feature to the current map center
+      if (positionLayerReady && wmeSDK?.Map) {
+        const mapCenter = await wmeSDK.Map.getMapCenter();
+        if (mapCenter) {
+          await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: POSITION_LAYER_NAME });
+          await wmeSDK.Map.addFeatureToLayer({
+            layerName: POSITION_LAYER_NAME,
+            feature: {
+              id: POSITION_FEATURE_ID,
+              type: 'Feature',
+              geometry: {
+                type: 'Point',
+                coordinates: [mapCenter.lon, mapCenter.lat],
+              },
+              properties: {},
+            },
+          });
+        }
+      }
+    } catch (e) {
+      log(`RAF position sync failed: ${e.message}`);
+    } finally {
+      isPositionFrameRunning = false;
+      if (positionFrameQueued) {
+        positionFrameQueued = false;
+        schedulePositionFrame();
+      }
+    }
+  }
+
+  // Add/update current user's position marker using a persistent SDK layer
+  async function showMyPositionMarker() {
+    if (!settings.showMyPosition || !wmeSDK?.Map) return;
 
     try {
-      // If showMyPositionOnMap is disabled, ensure the layer is removed and stop.
       if (!settings.showMyPositionOnMap) {
-        try {
-          // This will attempt to remove the layer. If it doesn't exist, it will fail silently.
-          wmeSDK.Map.removeLayer({ layerName: 'my_position_layer' });
-          log('Ensured position marker layer is removed (Show Me in Map disabled)');
-        } catch (e) {
-          // Layer likely didn't exist, which is the desired state.
+        if (positionLayerReady) {
+          try {
+            await wmeSDK.Map.removeLayer({ layerName: POSITION_LAYER_NAME });
+          } catch (e) {
+            if (!(e instanceof wmeSDK.Errors.InvalidStateError)) throw e;
+          }
+          positionLayerReady = false;
+          log('Removed position marker layer (Show Me on Map disabled)');
         }
-        return; // Exit the function to prevent recreation.
+        return;
       }
 
-      // Get current user info
-      let user = null;
-      
-      // Try SDK first
-      if (wmeSDK && wmeSDK.User && typeof wmeSDK.User.getUserInfo === 'function') {
-        user = wmeSDK.User.getUserInfo();
-      } else if (wmeSDK && wmeSDK.State && typeof wmeSDK.State.getUserInfo === 'function') {
-        user = wmeSDK.State.getUserInfo();
-      }
-      
-      // Fallback to W.loginManager.user (most reliable)
-      if (!user && typeof W !== 'undefined' && W.loginManager && W.loginManager.user) {
-        user = W.loginManager.user;
-      }
-      
-      if (!user || !user.userName) {
+      const user = await getCurrentUserInfo();
+      if (!user?.userName) {
         log('⚠️ Unable to get current user info');
         return;
       }
@@ -1203,121 +1589,77 @@
       const rankValue = typeof user.rank === 'number' ? user.rank : 0;
       const level = rankValue + 1;
 
-      log(`🗺️ Adding position marker for current user: ${username} (Level ${level})`);
-
-      // Get map center (approximate user position)
-      let mapCenter = null;
-      try {
-        if (typeof W !== 'undefined' && W.map && typeof W.map.getCenter === 'function') {
-          const olCenter = W.map.getCenter();
-          mapCenter = { lon: olCenter.lon, lat: olCenter.lat };
-        }
-      } catch (e) {
-        log('⚠️ Error getting map center:', e.message);
-      }
-      
+      const mapCenter = await wmeSDK.Map.getMapCenter();
       if (!mapCenter) {
         log('⚠️ Unable to get map center');
         return;
       }
 
-      // Create or update layer for current user marker
-      const layerName = 'my_position_layer';
-      
-      // Determine hardhat icon
-      let hardhatIcon;
-      
-      // Check if current user is in special hardhat settings
-      let isSpecialUser = false;
-      log(`🔍 Checking special hardhat for: ${username}, Settings:`, JSON.stringify(settings.specialHardhatUsers));
-      if (settings.specialHardhatUsers && settings.specialHardhatUsers[username]) {
-        const iconName = settings.specialHardhatUsers[username];
-        const hatVarName = 'HardHat' + iconName;
-        log(`🔍 Looking for hardhat variable: ${hatVarName}`);
-        if (typeof window[hatVarName] !== 'undefined') {
-          hardhatIcon = window[hatVarName];
-          isSpecialUser = true;
-          log(`🎩 Using special hardhat for current user: ${username} (${iconName})`);
-        } else {
-          log(`⚠️ Hardhat variable ${hatVarName} not found in window`);
-        }
-      } else {
-        log(`⚠️ ${username} not found in specialHardhatUsers`);
-      }
-      
-      // If not special user, use rank-based hardhat
-      if (!isSpecialUser) {
-        if (level === 1) hardhatIcon = window.HardHatGreen;
-        else if (level === 2) hardhatIcon = window.HardHatOrange;
-        else if (level === 3) hardhatIcon = window.HardHatBrown;
-        else if (level === 4) hardhatIcon = window.HardHatBlue;
-        else if (level === 5) hardhatIcon = window.HardHatRed;
-        else hardhatIcon = window.HardHatLightBlue;
-        log(`📍 Using rank-based hardhat for level ${level}`);
-      }
-      
-      // Check if layer exists, remove it so we can recreate with new icon
-      try {
-        wmeSDK.Map.getLayerOpacity({ layerName: layerName });
-        // Layer exists, remove it
-        wmeSDK.Map.removeLayer({ layerName: layerName });
-        log(`Removed existing layer: ${layerName}`);
-      } catch (e) {
-        // Layer doesn't exist, that's fine
-      }
-      
-      // Create the layer with current icon
-      log(`Creating layer: ${layerName}`);
-      
-      // Always show hardhat if special user, otherwise respect settings
+      // Determine icon (special hat overrides rank hat and respects showHardhat)
+      const assignedSpecial = settings.specialHardhatUsers?.[username];
+      const specialIcon = assignedSpecial ? getHardHatIconByName(assignedSpecial) : null;
+      const isSpecialUser = Boolean(specialIcon);
+      const hardhatIcon = isSpecialUser ? specialIcon : getHardHatIconForLevel(level);
       const shouldShowHardhat = isSpecialUser || settings.showHardhat;
-      
-      wmeSDK.Map.addLayer({
-        layerName: layerName,
-        styleRules: [{
-          predicate: () => true,
-          style: {
-            externalGraphic: shouldShowHardhat ? hardhatIcon : 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAA4AAAAOCAYAAAAfSC3RAAAABHNCSVQICAgIfAhkiAAAAAlwSFlzAAAAowAAAKMB8MeazgAAABl0RVh0U29mdHdhcmUAd3d3Lmlua3NjYXBlLm9yZ5vuPBoAAAEkSURBVCiRndI9LwRRFMbx3+zOzO7sYhcvhVJBIRGJQkIiEYlCQkIiEYlCQkIiEYlCQiIRiUJCIhGJQkIikYhEYhcv2Z3dnZ3Zndmdm8IXnOI8v/ucW6RSqdwCKAoii6IoiiKZTBJFEa1WKwAGg0G73e6eTqdzBehJkqRpmqbruhKGoaqq6na7XQB1Xdc0TVNEUVQURdE0TU3TNEVRlFQqFYC+YRiapmmapmmapmmapmmapmmapmmapmma/gu01lprbdd1f1prrd1u1+/3+/1+v9/vD4ZtNpuapqmqqiiKoqqqqiiK8vl8fn5+fn5+fn5+fn5+fn5+/u/n5+fn5+fn5+fn5+fn5+fn5+fn5+f/v9frBYZBEARB',
-            fillOpacity: 1,
-            graphicWidth: 50,
-            graphicHeight: 42,
-          },
-        }],
-      });
 
-      // Add or update feature
-      const featureId = 'my_position_marker';
-      wmeSDK.Map.addFeatureToLayer({
-        layerName: layerName,
+      positionLayerStyle.icon = shouldShowHardhat ? hardhatIcon : DEFAULT_MARKER_ICON;
+
+      if (!positionLayerReady) {
+        try {
+          await wmeSDK.Map.removeLayer({ layerName: POSITION_LAYER_NAME });
+        } catch (e) {
+          if (!(e instanceof wmeSDK.Errors.InvalidStateError)) throw e;
+        }
+
+        await wmeSDK.Map.addLayer({
+          layerName: POSITION_LAYER_NAME,
+          styleContext: {
+            getIcon: () => positionLayerStyle.icon,
+          },
+          styleRules: [{
+            predicate: () => true,
+            style: {
+              externalGraphic: '${getIcon}',
+              fillOpacity: 1,
+              graphicWidth: 50,
+              graphicHeight: 42,
+            },
+          }],
+        });
+        positionLayerReady = true;
+        log(`Created persistent layer: ${POSITION_LAYER_NAME}`);
+      } else {
+        await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: POSITION_LAYER_NAME });
+        await wmeSDK.Map.redrawLayer({ layerName: POSITION_LAYER_NAME });
+      }
+
+      await wmeSDK.Map.addFeatureToLayer({
+        layerName: POSITION_LAYER_NAME,
         feature: {
-          id: featureId,
+          id: POSITION_FEATURE_ID,
           type: 'Feature',
           geometry: {
             type: 'Point',
             coordinates: [mapCenter.lon, mapCenter.lat],
           },
           properties: {
-            username: username,
-            level: level,
+            username,
+            level,
           },
         },
       });
 
-      // Add username label using DOM manipulation (only if editor names are enabled)
-      setTimeout(() => {
-        const featureElement = wmeSDK.Map.getFeatureDomElement({
-          featureId: featureId,
-          layerName: layerName,
-        });
+      setTimeout(async () => {
+        try {
+          const featureElement = await wmeSDK.Map.getFeatureDomElement({
+            featureId: POSITION_FEATURE_ID,
+            layerName: POSITION_LAYER_NAME,
+          });
+          if (!featureElement) return;
 
-        if (featureElement) {
-          // Remove existing label first
           const existingLabel = featureElement.querySelector('.editor-username-label');
-          if (existingLabel) {
-            existingLabel.remove();
-          }
-          
-          // Only add label if editor names are enabled
+          if (existingLabel) existingLabel.remove();
+
           if (settings.enabled) {
             const labelDiv = document.createElement('div');
             labelDiv.className = 'editor-username-label';
@@ -1338,103 +1680,40 @@
               z-index: 1000;
             `;
             featureElement.appendChild(labelDiv);
-            log(`✅ Added label for current user: ${username}`);
-          } else {
-            log(`ℹ️ Skipped adding label for current user (editor names disabled)`);
           }
+        } catch (err) {
+          log(`Could not attach current user label: ${err.message}`);
         }
       }, 100);
-
     } catch (error) {
       logError(`Error showing my position marker: ${error.message}`);
     }
   }
 
-  function showCenterMapImage() {
+  async function showCenterMapImage() {
     try {
       log(`showCenterMapImage called. showMyPositionOnMap = ${settings.showMyPositionOnMap}`);
-      
-      // If showMyPositionOnMap is disabled, hide the center image and label
+
       if (!settings.showMyPositionOnMap) {
         const centerImage = document.getElementById('wme-center-map-image');
         const centerLabel = document.getElementById('wme-center-map-label');
-        log(`Attempting to hide center elements. Image exists: ${!!centerImage}, Label exists: ${!!centerLabel}`);
-        if (centerImage) {
-          centerImage.style.display = 'none';
-          log('Hidden center map image (Show Me in Map disabled)');
-        }
-        if (centerLabel) {
-          centerLabel.style.display = 'none';
-          log('Hidden center map label (Show Me in Map disabled)');
-        }
+        if (centerImage) centerImage.style.display = 'none';
+        if (centerLabel) centerLabel.style.display = 'none';
         return;
       }
-      
-      log('Show Me in Map is enabled, proceeding to show/update center image');
 
-      // Get current user info
-      let username = 'User';
-      let level = 1;
-      let hasUserInfo = false;
-      
-      try {
-        // Try SDK first
-        let user = null;
-        if (wmeSDK && wmeSDK.User && typeof wmeSDK.User.getUserInfo === 'function') {
-          user = wmeSDK.User.getUserInfo();
-          log('Got user from SDK.User.getUserInfo()');
-        } else if (wmeSDK && wmeSDK.State && typeof wmeSDK.State.getUserInfo === 'function') {
-          user = wmeSDK.State.getUserInfo();
-          log('Got user from SDK.State.getUserInfo()');
-        }
-        
-        // Fallback to W.loginManager.user (most reliable)
-        if (!user && typeof W !== 'undefined' && W.loginManager && W.loginManager.user) {
-          user = W.loginManager.user;
-          log('Got user from W.loginManager.user (fallback)');
-        }
-        
-        if (user && user.userName) {
-          username = user.userName;
-          const rankValue = typeof user.rank === 'number' ? user.rank : 0;
-          level = rankValue + 1;
-          hasUserInfo = true;
-          log(`Got user info: ${username} (L${level})`);
-        }
-      } catch (e) {
-        log('Could not get user info:', e.message);
-      }
-      
-      // Determine which hardhat icon to use
-      let hardhatIcon = window.HardHatRed; // Default for level 5
-      let isSpecialUser = false;
-      
-      // Check if current user has a special hardhat assigned
-      if (username && settings.specialHardhatUsers && settings.specialHardhatUsers[username]) {
-        const iconName = settings.specialHardhatUsers[username];
-        const hatVarName = 'HardHat' + iconName;
-        if (typeof window[hatVarName] !== 'undefined') {
-          hardhatIcon = window[hatVarName];
-          isSpecialUser = true;
-          log(`🎩 Using special hardhat for center image: ${username} (${iconName})`);
-        }
-      }
-      
-      // If not special user, use rank-based hardhat
-      if (!isSpecialUser) {
-        if (level === 1) hardhatIcon = window.HardHatGreen;
-        else if (level === 2) hardhatIcon = window.HardHatOrange;
-        else if (level === 3) hardhatIcon = window.HardHatBrown;
-        else if (level === 4) hardhatIcon = window.HardHatBlue;
-        else if (level === 5) hardhatIcon = window.HardHatRed;
-        else hardhatIcon = window.HardHatLightBlue;
-      }
-      
-      // Check if image already exists
+      const user = await getCurrentUserInfo();
+      const hasUserInfo = Boolean(user?.userName);
+      const username = hasUserInfo ? user.userName : 'User';
+      const rankValue = hasUserInfo && typeof user.rank === 'number' ? user.rank : 0;
+      const level = rankValue + 1;
+
+      const assignedSpecial = hasUserInfo ? settings.specialHardhatUsers?.[username] : null;
+      const specialIcon = assignedSpecial ? getHardHatIconByName(assignedSpecial) : null;
+      const hardhatIcon = specialIcon || getHardHatIconForLevel(level);
+
       let centerImage = document.getElementById('wme-center-map-image');
-      
       if (!centerImage) {
-        // Create new image element
         centerImage = document.createElement('img');
         centerImage.id = 'wme-center-map-image';
         centerImage.className = 'wme-center-map-image';
@@ -1442,59 +1721,55 @@
         document.body.appendChild(centerImage);
         log('Center map image created');
       }
-      
-      // Always update the image source (in case it changed)
+
       centerImage.src = hardhatIcon;
-      
-      // Only show label if we have user info AND editor names are enabled
+
       if (hasUserInfo && settings.enabled) {
-        // Check if label already exists
         let centerLabel = document.getElementById('wme-center-map-label');
-        
         if (!centerLabel) {
-          // Create label element
           centerLabel = document.createElement('div');
           centerLabel.id = 'wme-center-map-label';
           centerLabel.className = 'wme-center-map-label';
           document.body.appendChild(centerLabel);
         }
-        
-        // Update label text
         centerLabel.textContent = `${username} (L${level})`;
       } else {
-        // Remove label if it exists when editor names are disabled
         const centerLabel = document.getElementById('wme-center-map-label');
-        if (centerLabel) {
-          centerLabel.remove();
-        }
+        if (centerLabel) centerLabel.remove();
       }
-      
-      // Get map container
-      const mapContainer = document.getElementById('map');
+
+      let mapContainer = null;
+      try {
+        if (wmeSDK?.Map?.getMapViewportElement) {
+          mapContainer = await wmeSDK.Map.getMapViewportElement();
+        }
+      } catch (e) {
+        log(`getMapViewportElement failed: ${e.message}`);
+      }
+      if (!mapContainer) {
+        mapContainer = document.getElementById('map');
+      }
       if (!mapContainer) {
         log('Map container not found');
         return;
       }
-      
-      // Position the image in the center of the map
+
       const mapRect = mapContainer.getBoundingClientRect();
       const centerX = mapRect.left + mapRect.width / 2;
       const centerY = mapRect.top + mapRect.height / 2;
-      
+
       centerImage.style.left = centerX + 'px';
       centerImage.style.top = centerY + 'px';
-      centerImage.style.display = ''; // Ensure it's visible
-      
-      // Position the label below the image (if it exists)
+      centerImage.style.display = '';
+
       if (hasUserInfo) {
         const centerLabel = document.getElementById('wme-center-map-label');
         if (centerLabel) {
           centerLabel.style.left = centerX + 'px';
           centerLabel.style.top = (centerY + 25) + 'px';
-          centerLabel.style.display = ''; // Ensure it's visible
+          centerLabel.style.display = '';
         }
       }
-      
     } catch (error) {
       logError(`Error showing center map image: ${error.message}`);
     }
@@ -1628,9 +1903,12 @@
 
   // Cleanup on page unload
   window.addEventListener('beforeunload', () => {
-    if (updateInterval) {
-      clearInterval(updateInterval);
-    }
+    if (updateInterval) clearInterval(updateInterval);
+    if (updateDebounceTimer) clearTimeout(updateDebounceTimer);
+    if (positionRafId !== null) cancelAnimationFrame(positionRafId);
+    if (tooltipObserver) tooltipObserver.disconnect();
+    if (mapMutationObserver) mapMutationObserver.disconnect();
+    window.removeEventListener('resize', schedulePositionFrame);
   });
   function scriptupdatemonitor() {
     if (WazeToastr?.Ready) {
